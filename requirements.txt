@@ -1,0 +1,159 @@
+langchain
+langchain-middleware
+langchain-memory
+openai
+
+
+# LangChain Human-in-the-Loop Demo
+
+This project demonstrates how to build a LangChain agent that pauses for human approval before executing tool calls. It uses the `HumanInTheLoopMiddleware` from `langchain-middleware` and persists state across pauses with `MemorySaver`.
+
+## Prerequisites
+
+- Python 3.10+
+- An OpenAI API key set in the environment variable `OPENAI_API_KEY`.
+
+## Installation
+
+```bash
+pip install -r requirements.txt
+```
+
+## Running the Demo
+
+```bash
+python main.py
+```
+
+You will be prompted to enter user messages. The agent will pause when it wants to call the `calculator` tool, showing you the tool name, arguments, and a description. You can approve, reject, or edit the arguments before the agent resumes.
+
+Type `exit` or `quit` to end the session.
+
+## How It Works
+
+- The agent is created with `create_agent` and configured with:
+  - `HumanInTheLoopMiddleware` that interrupts on the `calculator` tool.
+  - `MemorySaver` as the checkpointer to persist the conversation state.
+- When the agent attempts a tool call, the middleware pauses execution and returns an interrupt.
+- The CLI displays the pending tool call and collects your decision.
+- The agent is resumed with the decisions via a `Command` object.
+- The state is automatically restored from `MemorySaver`, so the conversation context is preserved.
+
+## Extending
+
+You can add more tools and configure the middleware to interrupt on them by updating the `interrupt_on` list. The same pattern applies for any tool you want to review before execution.
+
+---
+
+
+#!/usr/bin/env python
+import json
+from typing import List, Dict, Any
+
+from langchain.chat_models import ChatOpenAI
+from langchain.agents import create_agent, AgentType
+from langchain.tools import CalculatorTool
+from langchain_middleware import HumanInTheLoopMiddleware
+from langchain_memory import MemorySaver
+from langchain_core.runnables import Command
+
+
+def create_human_in_loop_agent() -> Any:
+    """
+    Create a LangChain agent configured with Human-in-the-Loop middleware
+    and a MemorySaver checkpointer.
+    """
+    llm = ChatOpenAI(temperature=0)
+    tools = [CalculatorTool()]
+    middleware = [
+        HumanInTheLoopMiddleware(
+            interrupt_on=["calculator"],
+            description_prefix="Please review the following tool call:",
+        )
+    ]
+    checkpointer = MemorySaver()
+    agent = create_agent(
+        tools=tools,
+        llm=llm,
+        agent_type=AgentType.OPENAI_FUNCTIONS,
+        verbose=True,
+        middleware=middleware,
+        checkpointer=checkpointer,
+    )
+    return agent
+
+
+def handle_interrupt(result: Dict[str, Any], config: Dict[str, Any], agent) -> Any:
+    """
+    Handle an interrupt from the agent, collect user decisions, and resume execution.
+    """
+    interrupt_command = result["__interrupt__"][0]
+    interrupt_data = interrupt_command.value
+    action_requests = interrupt_data.get("action_requests", [])
+    decisions: List[Dict[str, Any]] = []
+
+    print("\n=== Human-in-the-Loop Interrupt ===")
+    for idx, req in enumerate(action_requests, start=1):
+        print(f"\nTool Call {idx}:")
+        print(f"  Tool Name   : {req.get('name')}")
+        print(f"  Arguments   : {json.dumps(req.get('arguments'), indent=2)}")
+        description = req.get("description")
+        if description:
+            print(f"  Description : {description}")
+
+        while True:
+            choice = input("\nApprove this tool call? (y/n/edit): ").strip().lower()
+            if choice == "y":
+                decisions.append({"type": "approve"})
+                break
+            elif choice == "n":
+                reason = input("Reason for rejection: ").strip()
+                decisions.append({"type": "reject", "message": reason})
+                break
+            elif choice == "edit":
+                new_args = input("Enter new arguments as JSON: ").strip()
+                try:
+                    new_args_dict = json.loads(new_args)
+                    req["arguments"] = new_args_dict
+                    decisions.append({"type": "approve"})
+                    break
+                except json.JSONDecodeError:
+                    print("Invalid JSON. Please try again.")
+            else:
+                print("Invalid choice. Please enter 'y', 'n', or 'edit'.")
+
+    # Resume the agent with the collected decisions
+    resume_command = Command(resume={"decisions": decisions})
+    new_result = agent.invoke(resume_command, config=config)
+    return new_result
+
+
+if __name__ == "__main__":
+    agent = create_human_in_loop_agent()
+
+    # Unique thread ID for this session
+    thread_id = "session-1"
+    config = {"configurable": {"thread_id": thread_id}}
+
+    print("=== LangChain Human-in-the-Loop Demo ===")
+    print("Type 'exit' to quit.\n")
+
+    while True:
+        user_input = input("\nUser: ")
+        if user_input.lower() in {"exit", "quit"}:
+            print("Exiting.")
+            break
+
+        # Invoke the agent with the user message
+        result = agent.invoke(
+            {"role": "user", "content": user_input},
+            config=config,
+        )
+
+        # Check for interrupt
+        while "__interrupt__" in result:
+            result = handle_interrupt(result, config, agent)
+
+        # Print the agent's response
+        output = result.get("output") or result
+        print("\nAgent:", output)
